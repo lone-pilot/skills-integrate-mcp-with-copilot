@@ -5,19 +5,48 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 import os
+import json
+import secrets
 from pathlib import Path
+from pydantic import BaseModel
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+SESSION_COOKIE_NAME = "admin_session_token"
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+
+def load_teacher_credentials() -> dict[str, str]:
+    credentials_path = current_dir / "teachers.json"
+    try:
+        with credentials_path.open("r", encoding="utf-8") as credentials_file:
+            loaded = json.load(credentials_file)
+    except FileNotFoundError:
+        raise RuntimeError(
+            "Missing teacher credentials file at src/teachers.json"
+        )
+
+    if not isinstance(loaded, dict):
+        raise RuntimeError("Invalid teacher credentials format in src/teachers.json")
+
+    return {
+        username: str(password)
+        for username, password in loaded.items()
+        if isinstance(username, str)
+    }
+
+
+teacher_credentials = load_teacher_credentials()
+admin_sessions: dict[str, str] = {}
 
 # In-memory activity database
 activities = {
@@ -78,6 +107,18 @@ activities = {
 }
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def get_admin_username(request: Request) -> str | None:
+    session_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not session_token:
+        return None
+    return admin_sessions.get(session_token)
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
@@ -88,9 +129,46 @@ def get_activities():
     return activities
 
 
+@app.post("/auth/login")
+def admin_login(payload: LoginRequest, response: Response):
+    expected_password = teacher_credentials.get(payload.username)
+    if not expected_password or payload.password != expected_password:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    session_token = secrets.token_urlsafe(32)
+    admin_sessions[session_token] = payload.username
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session_token,
+        httponly=True,
+        samesite="lax"
+    )
+    return {"message": "Logged in", "username": payload.username}
+
+
+@app.post("/auth/logout")
+def admin_logout(request: Request, response: Response):
+    session_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if session_token:
+        admin_sessions.pop(session_token, None)
+    response.delete_cookie(SESSION_COOKIE_NAME)
+    return {"message": "Logged out"}
+
+
+@app.get("/auth/me")
+def auth_me(request: Request):
+    username = get_admin_username(request)
+    if not username:
+        return {"authenticated": False}
+    return {"authenticated": True, "username": username}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    if not get_admin_username(request):
+        raise HTTPException(status_code=403, detail="Teacher login required")
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +189,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    if not get_admin_username(request):
+        raise HTTPException(status_code=403, detail="Teacher login required")
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
